@@ -1,0 +1,17 @@
+# Optional: only needed if deploying with Wrangler instead of pasting
+# worker.js into the Cloudflare dashboard.
+# Do NOT put GITHUB_TOKEN or UPLOAD_KEY in this file.
+# Set them as Worker secrets in the dashboard, or:
+#   npx wrangler secret put GITHUB_TOKEN
+#   npx wrangler secret put UPLOAD_KEY
+
+name = "xiaogui"
+main = "worker.js"
+compatibility_date = "2026-12-23"
+workers_dev = true
+
+[vars]
+GITHUB_OWNER = "lyin5518-boop"
+GITHUB_REPO = "hh"
+GITHUB_BRANCH = "main"
+ALLOWED_ORIGIN = "https://lyin5518-boop.github.io"
