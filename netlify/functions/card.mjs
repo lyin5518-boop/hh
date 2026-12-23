@@ -242,6 +242,8 @@ async function handleCardImage(env, id) {
 const KAMI_HASHES = new Set([
   "963c770383de780a01dbbdefc551383845d2cc6e3095d7cd5ebadc53c353f384",
   "194444d6a0cc8efa8248c024b3cf493173f876128870bd6af03963c85b5d5317",
+  "17aefed6fa60c19937ec09cb47b0c32f7767835c92e0f2d913761bb1963a21d8",
+  "187d770b2a63396b84aa88f2b4983f114091375f6143e2393b4a8d7e148e3edc",
 ]);
 async function handleKami(request, env) {
   const cors = corsHeaders(request, env);
