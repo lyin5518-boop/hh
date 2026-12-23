@@ -1,1 +1,60 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>卡片</title><style>body{font-family:system-ui,sans-serif;margin:0;background:#eef6ff;color:#333;text-align:center;padding:32px 18px}img{width:min(80vw,360px);border-radius:24px}p{font-size:22px;line-height:1.6;white-space:pre-wrap}</style></head><body><h1>图片＋文字卡片</h1><img id="pic" alt="演示图" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='360'%3E%3Crect width='360' height='360' rx='40' fill='%238ecbff'/%3E%3Ccircle cx='180' cy='160' r='80' fill='%23fff'/%3E%3Ctext x='180' y='185' font-size='72' text-anchor='middle'%3E⚽%3C/text%3E%3C/svg%3E"><p id="txt">扫码测试文字</p><script>const q=new URLSearchParams(location.search);if(q.get('text'))txt.textContent=q.get('text');if(q.get('img'))pic.src=q.get('img');</script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>图片＋文字卡片</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#eef6ff;color:#333;text-align:center;padding:32px 18px}
+h1{font-size:24px}
+img{width:min(86vw,420px);border-radius:24px;box-shadow:0 8px 30px #0002}
+p{font-size:22px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+#msg{color:#888;font-size:16px}
+</style>
+</head>
+<body>
+<h1>图片＋文字卡片</h1>
+<img id="pic" alt="卡片图片" style="display:none">
+<p id="txt"></p>
+<p id="msg">加载中…</p>
+<script>
+(function(){
+  var q=new URLSearchParams(location.search);
+  var pic=document.getElementById('pic');
+  var txt=document.getElementById('txt');
+  var msg=document.getElementById('msg');
+  function show(src,text){
+    if(src){pic.src=src;pic.style.display='';}
+    txt.textContent=text||'';
+    msg.textContent='';
+  }
+  function fail(){
+    msg.textContent='这张卡片找不到了，换个二维码试试';
+  }
+  var id=q.get('id')||'';
+  if(id){
+    if(!/^[A-Za-z0-9_-]{6,40}$/.test(id)){fail();return;}
+    fetch('uploads/'+id+'/card.json',{cache:'no-store'})
+      .then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})
+      .then(function(card){
+        var name='image.jpg';
+        if(card&&typeof card.imagePath==='string'){
+          var base=card.imagePath.split('/').pop();
+          if(/^[A-Za-z0-9_.-]+$/.test(base))name=base;
+        }
+        show('uploads/'+id+'/'+name,(card&&card.text)||'');
+      })
+      .catch(fail);
+    return;
+  }
+  // 旧演示链接兼容：?text=...&img=...
+  if(q.get('text')||q.get('img')){
+    show(q.get('img')||'',q.get('text')||'');
+    return;
+  }
+  fail();
+})();
+</script>
+</body>
+</html>
