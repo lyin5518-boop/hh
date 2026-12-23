@@ -14,4 +14,4 @@ workers_dev = true
 GITHUB_OWNER = "lyin5518-boop"
 GITHUB_REPO = "hh"
 GITHUB_BRANCH = "main"
-ALLOWED_ORIGIN = "https://lyin5518-boop.github.io"
+ALLOWED_ORIGIN = "https://lyin5518-boop.github.io,https://app.surprise.local"
