@@ -238,6 +238,29 @@ async function handleCardImage(env, id) {
   });
 }
 
+
+const KAMI_HASHES = new Set([
+  "963c770383de780a01dbbdefc551383845d2cc6e3095d7cd5ebadc53c353f384",
+  "194444d6a0cc8efa8248c024b3cf493173f876128870bd6af03963c85b5d5317",
+]);
+async function handleKami(request, env) {
+  const cors = corsHeaders(request, env);
+  let code = "";
+  try { code = String((await request.json()).code || "").trim().toLowerCase(); } catch {}
+  if (!code) return json({ ok: false, error: "请输入卡密" }, 400, cors);
+  const hash = await sha256Hex("xiaogui-kami:" + code);
+  if (!KAMI_HASHES.has(hash)) return json({ ok: false, error: "卡密不正确" }, 401, cors);
+  try {
+    const store = getStore("kami");
+    const used = await store.get(hash, { type: "json" });
+    if (used) return json({ ok: false, error: "卡密已被使用" }, 409, cors);
+    await store.setJSON(hash, { usedAt: new Date().toISOString() });
+  } catch {
+    return json({ ok: false, error: "验证失败，检查网络再试" }, 502, cors);
+  }
+  return json({ ok: true }, 200, cors);
+}
+
 function uploadPage() {
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>文字＋图片二维码</title>
@@ -2644,12 +2667,13 @@ export default async (request) => {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === "OPTIONS" && path === "/api/cards") {
+    if (request.method === "OPTIONS" && (path === "/api/cards" || path === "/api/kami")) {
       return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     }
     if (request.method === "GET" && path === "/" || path === "/upload") return uploadPage();
     if (request.method === "GET" && path === "/health") return json({ ok: true, configured: configOk(env) });
     if (request.method === "POST" && path === "/api/cards") return handleUpload(request, env);
+    if (request.method === "POST" && path === "/api/kami") return handleKami(request, env);
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
     if (request.method === "GET" && cardMatch && ID_RE.test(cardMatch[1])) {
@@ -2661,4 +2685,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/c/*", "/img/*"] };
