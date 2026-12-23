@@ -245,10 +245,40 @@ const KAMI_HASHES = new Set([
   "17aefed6fa60c19937ec09cb47b0c32f7767835c92e0f2d913761bb1963a21d8",
   "187d770b2a63396b84aa88f2b4983f114091375f6143e2393b4a8d7e148e3edc",
 ]);
+
+async function recordDevice(request, info) {
+  try {
+    const ip = request.headers.get("x-nf-client-connection-ip") || (request.headers.get("x-forwarded-for")||"").split(",")[0].trim() || "";
+    let geo = {};
+    try { geo = JSON.parse(request.headers.get("x-nf-geo") || "{}"); } catch {}
+    const rec = {
+      at: new Date().toISOString(),
+      event: String(info?.event || "launch").slice(0, 32),
+      model: String(info?.model || "").slice(0, 80),
+      brand: String(info?.brand || "").slice(0, 40),
+      android: String(info?.android || "").slice(0, 20),
+      sdk: String(info?.sdk || "").slice(0, 10),
+      app: String(info?.app || "").slice(0, 20),
+      deviceId: String(info?.deviceId || "").slice(0, 64),
+      ip, city: geo.city || "", region: geo.subdivision?.name || geo.region || "", country: geo.country?.name || geo.country || "",
+      ua: (request.headers.get("user-agent") || "").slice(0, 160),
+    };
+    await getStore("devices").setJSON(rec.at.replace(/[:.]/g,"-") + "-" + makeId(), rec);
+    return rec;
+  } catch { return null; }
+}
+async function handleDevice(request, env) {
+  const cors = corsHeaders(request, env);
+  let info = {};
+  try { info = await request.json(); } catch {}
+  await recordDevice(request, info);
+  return json({ ok: true }, 200, cors);
+}
+
 async function handleKami(request, env) {
   const cors = corsHeaders(request, env);
-  let code = "";
-  try { code = String((await request.json()).code || "").trim().toLowerCase(); } catch {}
+  let code = ""; let body = {};
+  try { body = await request.json(); code = String(body.code || "").trim().toLowerCase(); } catch {}
   if (!code) return json({ ok: false, error: "请输入卡密" }, 400, cors);
   const hash = await sha256Hex("xiaogui-kami:" + code);
   if (!KAMI_HASHES.has(hash)) return json({ ok: false, error: "卡密不正确" }, 401, cors);
@@ -257,6 +287,7 @@ async function handleKami(request, env) {
     const used = await store.get(hash, { type: "json" });
     if (used) return json({ ok: false, error: "卡密已被使用" }, 409, cors);
     await store.setJSON(hash, { usedAt: new Date().toISOString() });
+    await recordDevice(request, { ...(body.device || {}), event: "kami" });
   } catch {
     return json({ ok: false, error: "验证失败，检查网络再试" }, 502, cors);
   }
@@ -2669,13 +2700,14 @@ export default async (request) => {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === "OPTIONS" && (path === "/api/cards" || path === "/api/kami")) {
+    if (request.method === "OPTIONS" && (path === "/api/cards" || path === "/api/kami" || path === "/api/device")) {
       return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     }
     if (request.method === "GET" && path === "/" || path === "/upload") return uploadPage();
     if (request.method === "GET" && path === "/health") return json({ ok: true, configured: configOk(env) });
     if (request.method === "POST" && path === "/api/cards") return handleUpload(request, env);
     if (request.method === "POST" && path === "/api/kami") return handleKami(request, env);
+    if (request.method === "POST" && path === "/api/device") return handleDevice(request, env);
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
     if (request.method === "GET" && cardMatch && ID_RE.test(cardMatch[1])) {
@@ -2687,4 +2719,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/c/*", "/img/*"] };
