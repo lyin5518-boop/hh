@@ -13,6 +13,7 @@
 //
 // Never paste real token / passphrase values into this file, chat, or GitHub.
 
+import { getStore } from "@netlify/blobs";
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024; // 3 MiB after browser compression
 const MAX_TEXT_CHARS = 500;
 const ID_RE = /^[A-Za-z0-9_-]{12,32}$/;
@@ -133,7 +134,7 @@ async function getGitHubRaw(env, path) {
 }
 
 function configOk(env) {
-  return Boolean(env.GITHUB_OWNER && env.GITHUB_REPO && env.GITHUB_TOKEN && env.UPLOAD_KEY);
+  return Boolean(env.UPLOAD_KEY);
 }
 
 async function handleUpload(request, env) {
@@ -168,17 +169,11 @@ async function handleUpload(request, env) {
     createdAt: new Date().toISOString(),
   };
   try {
-    // Image first, card.json last: card.json is the "published" marker.
-    await putGitHubFile(env, imagePath, bytes, `Add card image ${id}`);
-    await putGitHubFile(
-      env,
-      `uploads/${id}/card.json`,
-      new TextEncoder().encode(JSON.stringify(card)),
-      `Add card ${id}`,
-    );
+    const store = getStore("cards");
+    await store.set(`${id}/image`, bytes, { metadata: { mime: type.mime } });
+    await store.setJSON(`${id}/card`, card);
   } catch {
-    // Do not forward GitHub's response: it can contain account/repo details.
-    return json({ error: "上传到仓库失败，稍后再试" }, 502, cors);
+    return json({ error: "上传失败，稍后再试" }, 502, cors);
   }
 
   const cardUrl = `${new URL(request.url).origin}/c/${id}`;
@@ -186,8 +181,12 @@ async function handleUpload(request, env) {
 }
 
 async function readCard(env, id) {
-  const res = await getGitHubRaw(env, `uploads/${id}/card.json`);
-  if (!res) return null;
+  try {
+    const card = await getStore("cards").get(`${id}/card`, { type: "json" });
+    if (card && typeof card.text === "string") return card;
+  } catch {}
+  const res = await fetch(`https://raw.githubusercontent.com/lyin5518-boop/hh/main/uploads/${id}/card.json`).catch(() => null);
+  if (!res || !res.ok) return null;
   try {
     const card = await res.json();
     if (!card || typeof card.text !== "string" || typeof card.imagePath !== "string") return null;
@@ -223,7 +222,11 @@ p{font-size:22px;line-height:1.6;white-space:pre-wrap;word-break:break-word}</st
 async function handleCardImage(env, id) {
   const card = await readCard(env, id);
   if (!card) return new Response("not found", { status: 404 });
-  const res = await getGitHubRaw(env, card.imagePath);
+  try {
+    const buf = await getStore("cards").get(`${id}/image`, { type: "arrayBuffer" });
+    if (buf) return new Response(buf, { headers: { "content-type": card.mime || "image/jpeg", "cache-control": "public, max-age=86400", "x-robots-tag": "noindex, nofollow" } });
+  } catch {}
+  const res = await fetch(`https://raw.githubusercontent.com/lyin5518-boop/hh/main/${card.imagePath}`).catch(() => null);
   if (!res) return new Response("not found", { status: 404 });
   return new Response(res.body, {
     headers: {
