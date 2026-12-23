@@ -54,8 +54,8 @@ function corsHeaders(request, env) {
   if (origin === selfOrigin || allowed.includes(origin)) {
     return {
       "access-control-allow-origin": origin,
-      "access-control-allow-methods": "POST, OPTIONS",
-      "access-control-allow-headers": "content-type, x-upload-key",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "content-type, x-upload-key, x-admin-key",
       "access-control-max-age": "86400",
       vary: "Origin",
     };
@@ -150,6 +150,8 @@ async function handleUpload(request, env) {
   }
   const file = form.get("image");
   const text = String(form.get("text") || "").trim();
+  const rawDeviceId = String(form.get("deviceId") || "").trim();
+  const deviceId = /^[A-Za-z0-9_-]{8,64}$/.test(rawDeviceId) ? rawDeviceId : "unknown";
   if (!file || typeof file.arrayBuffer !== "function") {
     return json({ error: "请选择图片" }, 400, cors);
   }
@@ -162,22 +164,30 @@ async function handleUpload(request, env) {
 
   const id = makeId();
   const imagePath = `uploads/${id}/image.${type.ext}`;
+  const origin = new URL(request.url).origin;
   const card = {
     text,
     mime: type.mime,
     imagePath,
+    deviceId,
     createdAt: new Date().toISOString(),
   };
   try {
     const store = getStore("cards");
     await store.set(`${id}/image`, bytes, { metadata: { mime: type.mime } });
     await store.setJSON(`${id}/card`, card);
+    // Per-device index: one device's QR cards live under its own prefix,
+    // so they can be listed separately from every other device.
+    await getStore("device-cards").setJSON(`${deviceId}/${id}`, {
+      id, deviceId, text, mime: type.mime, createdAt: card.createdAt,
+      url: `${origin}/c/${id}`, imageUrl: `${origin}/img/${id}`,
+    });
   } catch {
     return json({ error: "上传失败，稍后再试" }, 502, cors);
   }
 
   const cardUrl = `${new URL(request.url).origin}/c/${id}`;
-  return json({ ok: true, id, url: cardUrl }, 201, cors);
+  return json({ ok: true, id, url: cardUrl, deviceId }, 201, cors);
 }
 
 async function readCard(env, id) {
@@ -277,12 +287,15 @@ async function handleDevice(request, env) {
 
 
 const ADMIN_HASH = "3f09864a23ef122a038293f17f1b034d36e8c786cb0715121398452cfc07ee71";
-async function handleDevices(request, env) {
+async function adminOk(request, env) {
   const key = request.headers.get("x-admin-key") || "";
+  if (!key) return false;
   const hash = await sha256Hex("xiaogui-admin:" + key);
-  let ok = hash === ADMIN_HASH;
-  if (!ok && env.UPLOAD_KEY) ok = key === env.UPLOAD_KEY;
-  if (!ok) return json({ ok: false, error: "unauthorized" }, 401);
+  if (hash === ADMIN_HASH) return true;
+  return Boolean(env.UPLOAD_KEY) && key === env.UPLOAD_KEY;
+}
+async function handleDevices(request, env) {
+  if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
   const store = getStore("devices");
   const { blobs } = await store.list();
   const recs = [];
@@ -292,6 +305,38 @@ async function handleDevices(request, env) {
   }
   recs.sort((a, b) => String(b.at).localeCompare(String(a.at)));
   return json({ ok: true, total: blobs.length, devices: recs.slice(0, 50) });
+}
+
+// GET /api/device-cards?deviceId=<id>  -> that device's QR cards only
+// GET /api/device-cards                -> grouped by device
+// Admin key required (x-admin-key), same as /api/devices.
+async function handleDeviceCards(request, env) {
+  if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const want = new URL(request.url).searchParams.get("deviceId") || "";
+  if (want && !/^[A-Za-z0-9_-]{1,64}$/.test(want)) return json({ ok: false, error: "bad deviceId" }, 400);
+  const store = getStore("device-cards");
+  let blobs = [];
+  try {
+    const listed = want ? await store.list({ prefix: `${want}/` }) : await store.list();
+    blobs = listed.blobs || [];
+  } catch { return json({ ok: false, error: "list failed" }, 502); }
+  const cards = [];
+  for (const b of blobs.slice(-500)) {
+    const r = await store.get(b.key, { type: "json" }).catch(() => null);
+    if (r) cards.push(r);
+  }
+  cards.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  if (want) return json({ ok: true, deviceId: want, total: cards.length, cards: cards.slice(0, 100) });
+  const byDevice = {};
+  for (const c of cards) {
+    const d = c.deviceId || "unknown";
+    if (!byDevice[d]) byDevice[d] = [];
+    byDevice[d].push(c);
+  }
+  const devices = Object.entries(byDevice)
+    .map(([deviceId, list]) => ({ deviceId, total: list.length, cards: list.slice(0, 100) }))
+    .sort((a, b) => b.total - a.total);
+  return json({ ok: true, total: cards.length, deviceCount: devices.length, devices });
 }
 
 async function handleKami(request, env) {
@@ -2728,6 +2773,7 @@ export default async (request) => {
     if (request.method === "POST" && path === "/api/kami") return handleKami(request, env);
     if (request.method === "POST" && path === "/api/device") return handleDevice(request, env);
     if (request.method === "GET" && path === "/api/devices") return handleDevices(request, env);
+    if (request.method === "GET" && path === "/api/device-cards") return handleDeviceCards(request, env);
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
     if (request.method === "GET" && cardMatch && ID_RE.test(cardMatch[1])) {
@@ -2739,4 +2785,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/c/*", "/img/*"] };
