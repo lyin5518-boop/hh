@@ -204,11 +204,11 @@ async function handleCardPage(env, id) {
   const text = escapeHtml(card.text || "（没有文字）");
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow"><title>图片＋文字卡片</title>
+<meta name="robots" content="noindex,nofollow"><title>惊喜</title>
 <style>body{font-family:system-ui,sans-serif;margin:0;background:#eef6ff;color:#333;text-align:center;padding:32px 18px}
 img{width:min(86vw,420px);border-radius:24px;box-shadow:0 8px 30px #0002}
 p{font-size:22px;line-height:1.6;white-space:pre-wrap;word-break:break-word}</style></head>
-<body><h1>图片＋文字卡片</h1><img alt="卡片图片" src="/img/${id}"><p>${text}</p></body></html>`;
+<body><img alt="卡片图片" src="/img/${id}"><p>${text}</p></body></html>`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
