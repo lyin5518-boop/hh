@@ -294,6 +294,86 @@ async function adminOk(request, env) {
   if (hash === ADMIN_HASH) return true;
   return Boolean(env.UPLOAD_KEY) && key === env.UPLOAD_KEY;
 }
+
+// ---- 内部自动更新(惊喜 19.7+) ----
+// 检查/下载:用软件内已有的隐藏钥匙(x-upload-key);发布:单独的发布令牌,只存哈希。
+const UPDATE_PUBLISH_HASH = "1b43c66fb43c525edf1f6c661484bdf0c3451f746a514b74b514eab6425190e6";
+async function handleUpdateInfo(request, env) {
+  if (!(await uploadKeyOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const manifest = await getStore("app-update").get("manifest", { type: "json" });
+  if (!manifest) return json({ ok: true, versionCode: 0, versionName: "", notes: "", size: 0, sha256: "" });
+  return json({ ok: true, ...manifest });
+}
+async function handleUpdateApk(request, env) {
+  if (!(await uploadKeyOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const store = getStore("app-update");
+  const buf = await store.get("apk", { type: "arrayBuffer" });
+  if (!buf) return json({ ok: false, error: "no update" }, 404);
+  const manifest = await store.get("manifest", { type: "json" });
+  return new Response(buf, {
+    headers: {
+      "content-type": "application/vnd.android.package-archive",
+      "content-length": String(buf.byteLength),
+      "content-disposition": `attachment; filename="surprise-${(manifest && manifest.versionName) || "update"}.apk"`,
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex, nofollow",
+    },
+  });
+}
+async function handleUpdatePublish(request, env) {
+  const key = request.headers.get("x-publish-key") || "";
+  if (!key || (await sha256Hex(key)) !== UPDATE_PUBLISH_HASH) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  const url = new URL(request.url);
+  const versionName = (url.searchParams.get("versionName") || "").slice(0, 32);
+  const versionCode = parseInt(url.searchParams.get("versionCode") || "0", 10);
+  const notes = (url.searchParams.get("notes") || "").slice(0, 500);
+  if (!versionName || !Number.isInteger(versionCode) || versionCode <= 0) {
+    return json({ ok: false, error: "bad version" }, 400);
+  }
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength < 1024 || buf.byteLength > 32 * 1024 * 1024) {
+    return json({ ok: false, error: "bad size" }, 400);
+  }
+  const head = new Uint8Array(buf.slice(0, 2));
+  if (head[0] !== 0x50 || head[1] !== 0x4b) return json({ ok: false, error: "not apk" }, 400);
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  const sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const store = getStore("app-update");
+  await store.set("apk", buf);
+  const manifest = { versionName, versionCode, notes, size: buf.byteLength, sha256, updatedAt: new Date().toISOString() };
+  await store.setJSON("manifest", manifest);
+  return json({ ok: true, ...manifest });
+}
+
+// ---- 公告(惊喜 19.7+):默认空,不发不显示;发布/清除需管理员钥匙 ----
+async function handleAnnouncementGet(request, env) {
+  if (!(await uploadKeyOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const ann = await getStore("announcement").get("current", { type: "json" });
+  if (!ann || !ann.text) return json({ ok: true, announcement: null });
+  return json({ ok: true, announcement: ann });
+}
+async function handleAnnouncementSet(request, env) {
+  if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const store = getStore("announcement");
+  if (request.method === "DELETE") {
+    await store.delete("current");
+    return json({ ok: true, announcement: null });
+  }
+  let body = {};
+  try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+  if (body.clear) {
+    await store.delete("current");
+    return json({ ok: true, announcement: null });
+  }
+  const title = String(body.title || "").trim().slice(0, 80);
+  const text = String(body.text || "").trim().slice(0, 1000);
+  if (!text) return json({ ok: false, error: "empty text" }, 400);
+  const ann = { id: Date.now().toString(36) + "-" + makeId(), title, text, updatedAt: new Date().toISOString() };
+  await store.setJSON("current", ann);
+  return json({ ok: true, announcement: ann });
+}
 async function handleDevices(request, env) {
   if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
   const store = getStore("devices");
@@ -2773,6 +2853,11 @@ export default async (request) => {
     if (request.method === "POST" && path === "/api/kami") return handleKami(request, env);
     if (request.method === "POST" && path === "/api/device") return handleDevice(request, env);
     if (request.method === "GET" && path === "/api/devices") return handleDevices(request, env);
+    if (request.method === "GET" && path === "/api/update") return handleUpdateInfo(request, env);
+    if (request.method === "GET" && path === "/api/update/apk") return handleUpdateApk(request, env);
+    if (request.method === "POST" && path === "/api/update/publish") return handleUpdatePublish(request, env);
+    if (request.method === "GET" && path === "/api/announcement") return handleAnnouncementGet(request, env);
+    if ((request.method === "POST" || request.method === "DELETE") && path === "/api/announcement") return handleAnnouncementSet(request, env);
     if (request.method === "GET" && path === "/api/device-cards") return handleDeviceCards(request, env);
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
@@ -2785,4 +2870,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/publish", "/api/announcement", "/c/*", "/img/*"] };
