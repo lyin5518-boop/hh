@@ -307,46 +307,79 @@ async function handleUpdateInfo(request, env) {
 async function handleUpdateApk(request, env) {
   if (!(await uploadKeyOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
   const store = getStore("app-update");
-  const buf = await store.get("apk", { type: "arrayBuffer" });
-  if (!buf) return json({ ok: false, error: "no update" }, 404);
   const manifest = await store.get("manifest", { type: "json" });
+  if (!manifest) return json({ ok: false, error: "no update" }, 404);
+  const part = parseInt(new URL(request.url).searchParams.get("part") || "0", 10);
+  if (!Number.isInteger(part) || part < 0 || part >= (manifest.parts || 1)) {
+    return json({ ok: false, error: "bad part" }, 400);
+  }
+  const buf = await store.get(`chunk-${manifest.versionCode}-${part}`, { type: "arrayBuffer" });
+  if (!buf) return json({ ok: false, error: "no update" }, 404);
   return new Response(buf, {
     headers: {
       "content-type": "application/vnd.android.package-archive",
       "content-length": String(buf.byteLength),
-      "content-disposition": `attachment; filename="surprise-${(manifest && manifest.versionName) || "update"}.apk"`,
       "cache-control": "no-store",
       "x-robots-tag": "noindex, nofollow",
     },
   });
 }
-async function handleUpdatePublish(request, env) {
+async function publishKeyOk(request) {
   const key = request.headers.get("x-publish-key") || "";
-  if (!key || (await sha256Hex(key)) !== UPDATE_PUBLISH_HASH) {
-    return json({ ok: false, error: "unauthorized" }, 401);
+  return Boolean(key) && (await sha256Hex(key)) === UPDATE_PUBLISH_HASH;
+}
+// APK 约 5MB,Netlify 函数单次请求/响应有大小限制,所以分片存取(每片 <=2MB)
+async function handleUpdateChunk(request, env) {
+  if (!(await publishKeyOk(request))) return json({ ok: false, error: "unauthorized" }, 401);
+  const url = new URL(request.url);
+  const vc = parseInt(url.searchParams.get("versionCode") || "0", 10);
+  const index = parseInt(url.searchParams.get("index") || "-1", 10);
+  if (!Number.isInteger(vc) || vc <= 0 || !Number.isInteger(index) || index < 0 || index > 64) {
+    return json({ ok: false, error: "bad chunk" }, 400);
   }
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength === 0 || buf.byteLength > 2 * 1024 * 1024) {
+    return json({ ok: false, error: "bad size" }, 400);
+  }
+  if (index === 0) {
+    const head = new Uint8Array(buf.slice(0, 2));
+    if (head[0] !== 0x50 || head[1] !== 0x4b) return json({ ok: false, error: "not apk" }, 400);
+  }
+  await getStore("app-update").set(`chunk-${vc}-${index}`, buf);
+  return json({ ok: true, versionCode: vc, index, size: buf.byteLength });
+}
+async function handleUpdateFinalize(request, env) {
+  if (!(await publishKeyOk(request))) return json({ ok: false, error: "unauthorized" }, 401);
   const url = new URL(request.url);
   const versionName = (url.searchParams.get("versionName") || "").slice(0, 32);
   const versionCode = parseInt(url.searchParams.get("versionCode") || "0", 10);
   const notes = (url.searchParams.get("notes") || "").slice(0, 500);
-  if (!versionName || !Number.isInteger(versionCode) || versionCode <= 0) {
-    return json({ ok: false, error: "bad version" }, 400);
+  const parts = parseInt(url.searchParams.get("parts") || "0", 10);
+  const size = parseInt(url.searchParams.get("size") || "0", 10);
+  const sha256 = (url.searchParams.get("sha256") || "").toLowerCase();
+  if (!versionName || versionCode <= 0 || parts <= 0 || parts > 64 || size <= 0 || !/^[0-9a-f]{64}$/.test(sha256)) {
+    return json({ ok: false, error: "bad manifest" }, 400);
   }
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength < 1024 || buf.byteLength > 32 * 1024 * 1024) {
-    return json({ ok: false, error: "bad size" }, 400);
-  }
-  const head = new Uint8Array(buf.slice(0, 2));
-  if (head[0] !== 0x50 || head[1] !== 0x4b) return json({ ok: false, error: "not apk" }, 400);
-  const digest = await crypto.subtle.digest("SHA-256", buf);
-  const sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
   const store = getStore("app-update");
-  await store.set("apk", buf);
-  const manifest = { versionName, versionCode, notes, size: buf.byteLength, sha256, updatedAt: new Date().toISOString() };
+  const chunks = [];
+  let total = 0;
+  for (let i = 0; i < parts; i++) {
+    const buf = await store.get(`chunk-${versionCode}-${i}`, { type: "arrayBuffer" });
+    if (!buf) return json({ ok: false, error: "missing chunk " + i }, 400);
+    chunks.push(new Uint8Array(buf));
+    total += buf.byteLength;
+  }
+  if (total !== size) return json({ ok: false, error: "size mismatch" }, 400);
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { all.set(c, off); off += c.length; }
+  const digest = await crypto.subtle.digest("SHA-256", all);
+  const actual = [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
+  if (actual !== sha256) return json({ ok: false, error: "sha mismatch" }, 400);
+  const manifest = { versionName, versionCode, notes, size, sha256, parts, updatedAt: new Date().toISOString() };
   await store.setJSON("manifest", manifest);
   return json({ ok: true, ...manifest });
 }
-
 // ---- 公告(惊喜 19.7+):默认空,不发不显示;发布/清除需管理员钥匙 ----
 async function handleAnnouncementGet(request, env) {
   if (!(await uploadKeyOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
@@ -2855,7 +2888,8 @@ export default async (request) => {
     if (request.method === "GET" && path === "/api/devices") return handleDevices(request, env);
     if (request.method === "GET" && path === "/api/update") return handleUpdateInfo(request, env);
     if (request.method === "GET" && path === "/api/update/apk") return handleUpdateApk(request, env);
-    if (request.method === "POST" && path === "/api/update/publish") return handleUpdatePublish(request, env);
+    if (request.method === "POST" && path === "/api/update/chunk") return handleUpdateChunk(request, env);
+    if (request.method === "POST" && path === "/api/update/finalize") return handleUpdateFinalize(request, env);
     if (request.method === "GET" && path === "/api/announcement") return handleAnnouncementGet(request, env);
     if ((request.method === "POST" || request.method === "DELETE") && path === "/api/announcement") return handleAnnouncementSet(request, env);
     if (request.method === "GET" && path === "/api/device-cards") return handleDeviceCards(request, env);
@@ -2870,4 +2904,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/publish", "/api/announcement", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/c/*", "/img/*"] };
