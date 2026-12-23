@@ -275,6 +275,25 @@ async function handleDevice(request, env) {
   return json({ ok: true }, 200, cors);
 }
 
+
+const ADMIN_HASH = "3f09864a23ef122a038293f17f1b034d36e8c786cb0715121398452cfc07ee71";
+async function handleDevices(request, env) {
+  const key = request.headers.get("x-admin-key") || "";
+  const hash = await sha256Hex("xiaogui-admin:" + key);
+  let ok = hash === ADMIN_HASH;
+  if (!ok && env.UPLOAD_KEY) ok = key === env.UPLOAD_KEY;
+  if (!ok) return json({ ok: false, error: "unauthorized" }, 401);
+  const store = getStore("devices");
+  const { blobs } = await store.list();
+  const recs = [];
+  for (const b of blobs.slice(-200)) {
+    const r = await store.get(b.key, { type: "json" });
+    if (r) recs.push(r);
+  }
+  recs.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  return json({ ok: true, total: blobs.length, devices: recs.slice(0, 50) });
+}
+
 async function handleKami(request, env) {
   const cors = corsHeaders(request, env);
   let code = ""; let body = {};
@@ -2708,6 +2727,7 @@ export default async (request) => {
     if (request.method === "POST" && path === "/api/cards") return handleUpload(request, env);
     if (request.method === "POST" && path === "/api/kami") return handleKami(request, env);
     if (request.method === "POST" && path === "/api/device") return handleDevice(request, env);
+    if (request.method === "GET" && path === "/api/devices") return handleDevices(request, env);
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
     if (request.method === "GET" && cardMatch && ID_RE.test(cardMatch[1])) {
@@ -2719,4 +2739,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/c/*", "/img/*"] };
