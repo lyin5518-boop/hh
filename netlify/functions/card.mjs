@@ -266,6 +266,27 @@ async function recordDevice(request, info) {
       geo = JSON.parse(raw.startsWith("{") ? raw : atob(raw));
     } catch {}
     const geoName = (v) => (v && typeof v === "object" ? (v.name || v.code || "") : (v || ""));
+    let gCountry = geoName(geo.country), gRegion = geoName(geo.subdivision) || geoName(geo.region),
+        gCity = geoName(geo.city), gDistrict = geoName(geo.district) || geoName(geo.county) || "",
+        gPostal = String(geo.postalCode || geo.postal_code || "").slice(0, 16);
+    // Netlify geo 有时只给国家;省/市为空时用 ipwho.is 兜底查一次(失败不影响记录)
+    if (ip && (!gRegion || !gCity)) {
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 2500);
+        const r = await fetch("https://ipwho.is/" + encodeURIComponent(ip), { signal: ctl.signal });
+        clearTimeout(timer);
+        if (r.ok) {
+          const d = await r.json();
+          if (d && d.success !== false) {
+            gCountry = gCountry || String(d.country || "");
+            gRegion = gRegion || String(d.region || "");
+            gCity = gCity || String(d.city || "");
+            gPostal = gPostal || String(d.postal || "").slice(0, 16);
+          }
+        }
+      } catch {}
+    }
     const rec = {
       at: new Date().toISOString(),
       event: String(info?.event || "launch").slice(0, 32),
@@ -275,10 +296,8 @@ async function recordDevice(request, info) {
       sdk: String(info?.sdk || "").slice(0, 10),
       app: String(info?.app || "").slice(0, 20),
       deviceId: String(info?.deviceId || "").slice(0, 64),
-      ip, city: geoName(geo.city), region: geoName(geo.subdivision) || geoName(geo.region),
-      district: geoName(geo.district) || geoName(geo.county) || "",
-      postalCode: String(geo.postalCode || geo.postal_code || "").slice(0, 16),
-      country: geoName(geo.country),
+      ip, city: gCity, region: gRegion, district: gDistrict,
+      postalCode: gPostal, country: gCountry,
       ua: (request.headers.get("user-agent") || "").slice(0, 160),
     };
     await getStore("devices").setJSON(rec.at.replace(/[:.]/g,"-") + "-" + makeId(), rec);
