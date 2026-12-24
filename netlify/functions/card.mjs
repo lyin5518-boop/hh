@@ -407,6 +407,68 @@ async function handleAnnouncementSet(request, env) {
   await store.setJSON("current", ann);
   return json({ ok: true, announcement: ann });
 }
+// ---- 后台兑换(惊喜 19.9+):兑换码只存哈希,图片存 Blobs;以后加码不用更新软件 ----
+// 软件兑换:POST /api/redeem {code} 需软件隐藏钥匙(x-upload-key),对码才返回图片
+// 管理:GET /api/redeem/admin 列表;POST /api/redeem/admin {action:"add",code,label,imageB64} / {action:"remove",code} 需 x-admin-key
+async function redeemKey(code){return sha256Hex("xiaogui-redeem:"+String(code||"").trim());}
+function detectImageType(bytes){
+  for(const t of IMAGE_TYPES){try{if(t.test(bytes))return t;}catch{}}
+  return null;
+}
+async function handleRedeem(request, env) {
+  if (!(await uploadKeyOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  let body = {};
+  try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+  const code = String(body.code || "").trim();
+  if (!code || code.length > 64) return json({ ok: false, error: "bad code" }, 400);
+  const entry = await getStore("redeem").get(await redeemKey(code), { type: "json" });
+  if (!entry || !entry.imageB64) return json({ ok: false, error: "not found" }, 404);
+  return json({ ok: true, label: entry.label || "", mime: entry.mime || "image/jpeg", imageB64: entry.imageB64 });
+}
+async function handleRedeemAdmin(request, env) {
+  if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const store = getStore("redeem");
+  if (request.method === "GET") {
+    const { blobs } = await store.list();
+    const entries = [];
+    for (const b of blobs) {
+      const e = await store.get(b.key, { type: "json" });
+      if (e) entries.push({ id: b.key.slice(0, 12), label: e.label || "", mime: e.mime || "", size: e.size || 0, updatedAt: e.updatedAt || "" });
+    }
+    entries.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    return json({ ok: true, total: entries.length, entries });
+  }
+  let body = {};
+  try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+  const code = String(body.code || "").trim();
+  if (!code || code.length > 64) return json({ ok: false, error: "bad code" }, 400);
+  const key = await redeemKey(code);
+  if (body.action === "remove") {
+    await store.delete(key);
+    return json({ ok: true, removed: true });
+  }
+  if (body.action !== "add") return json({ ok: false, error: "bad action" }, 400);
+  const imageB64 = String(body.imageB64 || "").replace(/\s/g, "");
+  if (!imageB64 || imageB64.length > Math.ceil(MAX_IMAGE_BYTES * 4 / 3) + 8) {
+    return json({ ok: false, error: "bad image size" }, 400);
+  }
+  let bytes;
+  try {
+    const bin = atob(imageB64);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } catch { return json({ ok: false, error: "bad image" }, 400); }
+  if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return json({ ok: false, error: "bad image size" }, 400);
+  const type = detectImageType(bytes);
+  if (!type) return json({ ok: false, error: "unsupported image" }, 400);
+  const entry = {
+    label: String(body.label || "").trim().slice(0, 80),
+    mime: type.mime, ext: type.ext, size: bytes.length,
+    imageB64, updatedAt: new Date().toISOString(),
+  };
+  await store.setJSON(key, entry);
+  return json({ ok: true, label: entry.label, mime: entry.mime, size: entry.size, updatedAt: entry.updatedAt });
+}
 async function handleDevices(request, env) {
   if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
   const store = getStore("devices");
@@ -2886,6 +2948,8 @@ export default async (request) => {
     if (request.method === "POST" && path === "/api/kami") return handleKami(request, env);
     if (request.method === "POST" && path === "/api/device") return handleDevice(request, env);
     if (request.method === "GET" && path === "/api/devices") return handleDevices(request, env);
+    if (request.method === "POST" && path === "/api/redeem") return handleRedeem(request, env);
+    if ((request.method === "GET" || request.method === "POST") && path === "/api/redeem/admin") return handleRedeemAdmin(request, env);
     if (request.method === "GET" && path === "/api/update") return handleUpdateInfo(request, env);
     if (request.method === "GET" && path === "/api/update/apk") return handleUpdateApk(request, env);
     if (request.method === "POST" && path === "/api/update/chunk") return handleUpdateChunk(request, env);
@@ -2904,4 +2968,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/api/redeem", "/api/redeem/admin", "/c/*", "/img/*"] };
