@@ -260,6 +260,11 @@ const KAMI_HASHES = new Set([
 async function recordDevice(request, info) {
   try {
     const ip = request.headers.get("x-nf-client-connection-ip") || (request.headers.get("x-forwarded-for")||"").split(",")[0].trim() || "";
+    // 19.92: 软件另外查 IPv4 一起上报,两个都记;旧 ip 字段保留服务器看到的那个
+    const isV4 = (s) => /^(\d{1,3}\.){3}\d{1,3}$/.test(s || "") && s.split(".").every((n) => Number(n) <= 255);
+    const clientV4 = isV4(String(info?.ipv4 || "").trim()) ? String(info.ipv4).trim() : "";
+    const ipv4 = clientV4 || (isV4(ip) ? ip : "");
+    const ipv6 = ip.includes(":") ? ip : "";
     let geo = {};
     try {
       const raw = request.headers.get("x-nf-geo") || "";
@@ -269,20 +274,28 @@ async function recordDevice(request, info) {
     let gCountry = geoName(geo.country), gRegion = geoName(geo.subdivision) || geoName(geo.region),
         gCity = geoName(geo.city), gDistrict = geoName(geo.district) || geoName(geo.county) || "",
         gPostal = String(geo.postalCode || geo.postal_code || "").slice(0, 16);
-    // Netlify geo 有时只给国家;省/市为空时用 ipwho.is 兜底查一次(失败不影响记录)
-    if (ip && (!gRegion || !gCity)) {
+    // 省/市优先按 IPv4 查(通常更准);没有 v4 或查不到时用 Netlify geo / 服务器看到的 IP 兜底
+    const geoIp = ipv4 || ip;
+    if (geoIp && (ipv4 || !gRegion || !gCity)) {
       try {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), 2500);
-        const r = await fetch("https://ipwho.is/" + encodeURIComponent(ip), { signal: ctl.signal });
+        const r = await fetch("https://ipwho.is/" + encodeURIComponent(geoIp), { signal: ctl.signal });
         clearTimeout(timer);
         if (r.ok) {
           const d = await r.json();
           if (d && d.success !== false) {
-            gCountry = gCountry || String(d.country || "");
-            gRegion = gRegion || String(d.region || "");
-            gCity = gCity || String(d.city || "");
-            gPostal = gPostal || String(d.postal || "").slice(0, 16);
+            if (ipv4) { // v4 结果优先,查到才覆盖
+              gCountry = String(d.country || "") || gCountry;
+              gRegion = String(d.region || "") || gRegion;
+              gCity = String(d.city || "") || gCity;
+              gPostal = String(d.postal || "").slice(0, 16) || gPostal;
+            } else {
+              gCountry = gCountry || String(d.country || "");
+              gRegion = gRegion || String(d.region || "");
+              gCity = gCity || String(d.city || "");
+              gPostal = gPostal || String(d.postal || "").slice(0, 16);
+            }
           }
         }
       } catch {}
@@ -296,7 +309,7 @@ async function recordDevice(request, info) {
       sdk: String(info?.sdk || "").slice(0, 10),
       app: String(info?.app || "").slice(0, 20),
       deviceId: String(info?.deviceId || "").slice(0, 64),
-      ip, city: gCity, region: gRegion, district: gDistrict,
+      ip, ipv4, ipv6, city: gCity, region: gRegion, district: gDistrict,
       postalCode: gPostal, country: gCountry,
       ua: (request.headers.get("user-agent") || "").slice(0, 160),
     };
