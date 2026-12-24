@@ -421,19 +421,19 @@ async function handleRedeem(request, env) {
   try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
   const code = String(body.code || "").trim();
   if (!code || code.length > 64) return json({ ok: false, error: "bad code" }, 400);
-  const entry = await getStore("redeem").get(await redeemKey(code), { type: "json" });
+  const entry = await getStore({ name: "redeem", consistency: "strong" }).get(await redeemKey(code), { type: "json" });
   if (!entry || !entry.imageB64) return json({ ok: false, error: "not found" }, 404);
   return json({ ok: true, label: entry.label || "", mime: entry.mime || "image/jpeg", imageB64: entry.imageB64 });
 }
 async function handleRedeemAdmin(request, env) {
   if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
-  const store = getStore("redeem");
+  const store = getStore({ name: "redeem", consistency: "strong" });
   if (request.method === "GET") {
     const { blobs } = await store.list();
     const entries = [];
     for (const b of blobs) {
       const e = await store.get(b.key, { type: "json" });
-      if (e) entries.push({ id: b.key.slice(0, 12), label: e.label || "", mime: e.mime || "", size: e.size || 0, updatedAt: e.updatedAt || "" });
+      entries.push({ id: b.key.slice(0, 12), label: (e && e.label) || "", mime: (e && e.mime) || "", size: (e && e.size) || 0, updatedAt: (e && e.updatedAt) || "" });
     }
     entries.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     return json({ ok: true, total: entries.length, entries });
