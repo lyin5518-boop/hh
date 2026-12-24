@@ -15,6 +15,7 @@
 
 import { getStore } from "@netlify/blobs";
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024; // 3 MiB after browser compression
+const MAX_REDEEM_VIDEO_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_CHARS = 500;
 const ID_RE = /^[A-Za-z0-9_-]{12,32}$/;
 
@@ -260,7 +261,11 @@ async function recordDevice(request, info) {
   try {
     const ip = request.headers.get("x-nf-client-connection-ip") || (request.headers.get("x-forwarded-for")||"").split(",")[0].trim() || "";
     let geo = {};
-    try { geo = JSON.parse(request.headers.get("x-nf-geo") || "{}"); } catch {}
+    try {
+      const raw = request.headers.get("x-nf-geo") || "";
+      geo = JSON.parse(raw.startsWith("{") ? raw : atob(raw));
+    } catch {}
+    const geoName = (v) => (v && typeof v === "object" ? (v.name || v.code || "") : (v || ""));
     const rec = {
       at: new Date().toISOString(),
       event: String(info?.event || "launch").slice(0, 32),
@@ -270,7 +275,10 @@ async function recordDevice(request, info) {
       sdk: String(info?.sdk || "").slice(0, 10),
       app: String(info?.app || "").slice(0, 20),
       deviceId: String(info?.deviceId || "").slice(0, 64),
-      ip, city: geo.city || "", region: geo.subdivision?.name || geo.region || "", country: geo.country?.name || geo.country || "",
+      ip, city: geoName(geo.city), region: geoName(geo.subdivision) || geoName(geo.region),
+      district: geoName(geo.district) || geoName(geo.county) || "",
+      postalCode: String(geo.postalCode || geo.postal_code || "").slice(0, 16),
+      country: geoName(geo.country),
       ua: (request.headers.get("user-agent") || "").slice(0, 160),
     };
     await getStore("devices").setJSON(rec.at.replace(/[:.]/g,"-") + "-" + makeId(), rec);
@@ -413,6 +421,9 @@ async function handleAnnouncementSet(request, env) {
 async function redeemKey(code){return sha256Hex("xiaogui-redeem:"+String(code||"").trim());}
 function detectImageType(bytes){
   for(const t of IMAGE_TYPES){try{if(t.test(bytes))return t;}catch{}}
+  // mp4: ftyp box at offset 4
+  if(bytes.length>12 && bytes[4]===0x66 && bytes[5]===0x74 && bytes[6]===0x79 && bytes[7]===0x70)
+    return {ext:"mp4",mime:"video/mp4"};
   return null;
 }
 async function handleRedeem(request, env) {
@@ -423,7 +434,7 @@ async function handleRedeem(request, env) {
   if (!code || code.length > 64) return json({ ok: false, error: "bad code" }, 400);
   const entry = await getStore({ name: "redeem", consistency: "strong" }).get(await redeemKey(code), { type: "json" });
   if (!entry || !entry.imageB64) return json({ ok: false, error: "not found" }, 404);
-  return json({ ok: true, label: entry.label || "", mime: entry.mime || "image/jpeg", imageB64: entry.imageB64 });
+  return json({ ok: true, label: entry.label || "", kind: entry.kind || ((entry.mime||"").startsWith("video/") ? "video" : "image"), mime: entry.mime || "image/jpeg", imageB64: entry.imageB64 });
 }
 async function handleRedeemAdmin(request, env) {
   if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
@@ -449,7 +460,7 @@ async function handleRedeemAdmin(request, env) {
   }
   if (body.action !== "add") return json({ ok: false, error: "bad action" }, 400);
   const imageB64 = String(body.imageB64 || "").replace(/\s/g, "");
-  if (!imageB64 || imageB64.length > Math.ceil(MAX_IMAGE_BYTES * 4 / 3) + 8) {
+  if (!imageB64 || imageB64.length > Math.ceil(MAX_REDEEM_VIDEO_BYTES * 4 / 3) + 8) {
     return json({ ok: false, error: "bad image size" }, 400);
   }
   let bytes;
@@ -458,11 +469,13 @@ async function handleRedeemAdmin(request, env) {
     bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   } catch { return json({ ok: false, error: "bad image" }, 400); }
-  if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return json({ ok: false, error: "bad image size" }, 400);
+  if (bytes.length === 0 || bytes.length > MAX_REDEEM_VIDEO_BYTES) return json({ ok: false, error: "bad image size" }, 400);
   const type = detectImageType(bytes);
   if (!type) return json({ ok: false, error: "unsupported image" }, 400);
+  if (type.mime !== "video/mp4" && bytes.length > MAX_IMAGE_BYTES) return json({ ok: false, error: "bad image size" }, 400);
   const entry = {
     label: String(body.label || "").trim().slice(0, 80),
+    kind: type.mime === "video/mp4" ? "video" : "image",
     mime: type.mime, ext: type.ext, size: bytes.length,
     imageB64, updatedAt: new Date().toISOString(),
   };
