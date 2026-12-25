@@ -536,12 +536,12 @@ async function handleDevices(request, env) {
   const store = getStore("devices");
   const { blobs } = await store.list();
   const recs = [];
-  for (const b of blobs.slice(-200)) {
+  for (const b of blobs.slice(-500)) {
     const r = await store.get(b.key, { type: "json" });
     if (r) recs.push(r);
   }
   recs.sort((a, b) => String(b.at).localeCompare(String(a.at)));
-  return json({ ok: true, total: blobs.length, devices: recs.slice(0, 50) });
+  return json({ ok: true, total: blobs.length, devices: recs.slice(0, 500) });
 }
 
 // GET /api/device-cards?deviceId=<id>  -> that device's QR cards only
@@ -756,6 +756,8 @@ a{color:#4f46e5}
 #lightbox img,#lightbox video{max-width:94vw;max-height:76vh;border-radius:14px;background:#000}
 #lbCap{color:#fff;font-size:14px;text-align:center;word-break:break-all}
 #lightbox .bar{display:flex;gap:10px}
+.moreBtn{width:100%;margin-top:12px;background:#e0e7ff;color:#3730a3}
+.moreBtn:disabled{opacity:.55;cursor:default}
 </style></head><body>
 <header><h1>🎁 惊喜后台看板</h1><p>谁打开了、二维码、公告、功能开关，一页看完</p></header>
 <main>
@@ -811,15 +813,34 @@ function renderOverview(d){
     "<div class=row><div>📢 "+ann+"</div></div><div class=row><div>⬆️ "+upd+"</div></div>"+
     "<div class=row><div class=small>打开记录自动保留最近 "+esc(d.deviceKeep||500)+" 条，旧的自动清理。</div></div>";
 }
+var deviceList=[],deviceShown=0,deviceTotal=0;
+var DEVICE_PAGE=10;
+function deviceRow(r){
+  var place=[r.region,r.city].filter(Boolean).join(" ")||"未知地区";
+  return "<div class=row><div><b>"+esc((r.brand||"")+" "+(r.model||""))+"</b> <span class=badge>"+esc(r.app||"")+"</span>"+
+    "<div class=small>"+esc(fmtTime(r.at))+" · "+esc(place)+(r.event&&r.event!=="launch"?" · "+esc(r.event):"")+"</div>"+
+    "<div class=small>IPv4："+esc(r.ipv4||"无")+"<br>IPv6："+esc(r.ipv6||r.ip||"无")+"</div></div></div>";
+}
 function renderDevices(d){
+  deviceList=(d&&d.devices)||[];deviceTotal=(d&&d.total)||deviceList.length;deviceShown=0;
   var box=document.getElementById("devices");
-  if(!d.devices||!d.devices.length){box.innerHTML="<p class=small>还没有记录</p>";return}
-  box.innerHTML="<p class=small>共 "+esc(d.total)+" 条，下面是最近的</p>"+d.devices.map(function(r){
-    var place=[r.region,r.city].filter(Boolean).join(" ")||"未知地区";
-    return "<div class=row><div><b>"+esc((r.brand||"")+" "+(r.model||""))+"</b> <span class=badge>"+esc(r.app||"")+"</span>"+
-      "<div class=small>"+esc(fmtTime(r.at))+" · "+esc(place)+(r.event&&r.event!=="launch"?" · "+esc(r.event):"")+"</div>"+
-      "<div class=small>IPv4："+esc(r.ipv4||"无")+"<br>IPv6："+esc(r.ipv6||r.ip||"无")+"</div></div></div>";
-  }).join("");
+  if(!deviceList.length){box.innerHTML="<p class=small>还没有记录</p>";return}
+  box.innerHTML="<p class=small>共 "+esc(deviceTotal)+" 条，最新在最上面</p><div id=deviceRows></div>"+
+    "<button class='moreBtn' id=deviceMore>显示更多</button>";
+  document.getElementById("deviceMore").addEventListener("click",showMoreDevices);
+  showMoreDevices();
+}
+function showMoreDevices(){
+  var rows=document.getElementById("deviceRows");if(!rows)return;
+  var next=deviceList.slice(deviceShown,deviceShown+DEVICE_PAGE);
+  rows.insertAdjacentHTML("beforeend",next.map(deviceRow).join(""));
+  deviceShown+=next.length;
+  var btn=document.getElementById("deviceMore");if(!btn)return;
+  if(deviceShown>=deviceList.length){
+    btn.textContent="已全部显示（"+deviceList.length+" 条）";btn.disabled=true;
+  }else{
+    btn.textContent="显示更多（还剩 "+(deviceList.length-deviceShown)+" 条）";btn.disabled=false;
+  }
 }
 function renderCards(d){
   var box=document.getElementById("cards");
@@ -834,39 +855,58 @@ function renderCards(d){
   }).join("");
 }
 
-var galleryItems=[],galleryUrls=[];
+var galleryItems=[],galleryUrls=[],galleryShown=0;var GALLERY_PAGE=12;
 function fetchMedia(item,dl){
   return fetch("/api/admin/image?src="+encodeURIComponent(item.src)+"&ref="+encodeURIComponent(item.ref)+(dl?"&dl=1":""),
     {headers:{"x-admin-key":getKey()}}).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.blob()});
 }
+function galleryTile(it,i){
+  var badge=it.src==="redeem"?"<span class='srcbadge src-redeem'>兑换奖励</span>":"<span class='srcbadge src-card'>二维码</span>";
+  return "<button class=tile data-i='"+i+"'><span class=media data-i='"+i+"'></span>"+
+    "<span class=cap>"+badge+"<br><b>"+esc(it.title||"")+"</b><br>"+esc(fmtTime(it.createdAt))+
+    (it.deviceId?"<br>设备 …"+esc(String(it.deviceId).slice(-6)):"")+(it.legacy?"<br>旧卡片":"")+"</span></button>";
+}
 function renderGallery(d){
   var box=document.getElementById("gallery");
-  galleryItems=d.images||[];
+  galleryItems=d.images||[];galleryShown=0;
   galleryUrls.forEach(function(u){URL.revokeObjectURL(u)});galleryUrls=[];
   if(!galleryItems.length){box.innerHTML="<p class=small>还没有图片</p>";return}
-  box.innerHTML="<p class=small>共 "+esc(d.total)+" 个（二维码 "+esc(d.cardTotal)+" · 兑换奖励 "+esc(d.redeemTotal)+"）</p>"+
-    "<div class=grid>"+galleryItems.map(function(it,i){
-      var badge=it.src==="redeem"?"<span class='srcbadge src-redeem'>兑换奖励</span>":"<span class='srcbadge src-card'>二维码</span>";
-      return "<button class=tile data-i='"+i+"'><span class=media data-i='"+i+"'></span>"+
-        "<span class=cap>"+badge+"<br><b>"+esc(it.title||"")+"</b><br>"+esc(fmtTime(it.createdAt))+
-        (it.deviceId?"<br>设备 …"+esc(String(it.deviceId).slice(-6)):"")+(it.legacy?"<br>旧卡片":"")+"</span></button>";
-    }).join("")+"</div>"+
-    (d.legacyError?"<p class=small>旧卡片暂时列不出来（"+esc(d.legacyError)+"），其他图片不受影响。</p>":"");
-  galleryItems.forEach(function(it,i){
+  box.innerHTML="<p class=small>共 "+esc(d.total)+" 个（二维码 "+esc(d.cardTotal)+" · 兑换奖励 "+esc(d.redeemTotal)+"），最新在最上面</p>"+
+    "<div class=grid id=galleryGrid></div>"+
+    (d.legacyError?"<p class=small>旧卡片暂时列不出来（"+esc(d.legacyError)+"），其他图片不受影响。</p>":"")+
+    "<button class='moreBtn' id=galleryMore>显示更多</button>";
+  document.getElementById("galleryMore").addEventListener("click",showMoreGallery);
+  showMoreGallery();
+}
+function showMoreGallery(){
+  var grid=document.getElementById("galleryGrid");if(!grid)return;
+  var start=galleryShown;
+  var batch=galleryItems.slice(start,start+GALLERY_PAGE);
+  grid.insertAdjacentHTML("beforeend",batch.map(function(it,j){return galleryTile(it,start+j)}).join(""));
+  galleryShown+=batch.length;
+  batch.forEach(function(it,j){
+    var i=start+j;
     fetchMedia(it).then(function(blob){
       var url=URL.createObjectURL(blob);galleryUrls.push(url);
-      var holder=box.querySelector(".media[data-i='"+i+"']");if(!holder)return;
+      var holder=grid.querySelector(".media[data-i='"+i+"']");if(!holder)return;
       holder.innerHTML=it.kind==="video"
         ?"<video src='"+url+"' muted playsinline preload=metadata></video>"
         :"<img src='"+url+"' alt=''>";
     }).catch(function(){
-      var holder=box.querySelector(".media[data-i='"+i+"']");
+      var holder=grid.querySelector(".media[data-i='"+i+"']");
       if(holder)holder.innerHTML="<span class=cap>加载失败</span>";
     });
   });
-  box.querySelectorAll(".tile").forEach(function(t){
+  grid.querySelectorAll(".tile:not([data-bound])").forEach(function(t){
+    t.setAttribute("data-bound","1");
     t.addEventListener("click",function(){openLightbox(galleryItems[Number(t.dataset.i)])});
   });
+  var btn=document.getElementById("galleryMore");if(!btn)return;
+  if(galleryShown>=galleryItems.length){
+    btn.textContent="已全部显示（"+galleryItems.length+" 个）";btn.disabled=true;
+  }else{
+    btn.textContent="显示更多（还剩 "+(galleryItems.length-galleryShown)+" 个）";btn.disabled=false;
+  }
 }
 var lbItem=null,lbUrl="";
 function openLightbox(it){
