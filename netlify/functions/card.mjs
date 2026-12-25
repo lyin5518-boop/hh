@@ -257,6 +257,21 @@ const KAMI_HASHES = new Set([
   "187d770b2a63396b84aa88f2b4983f114091375f6143e2393b4a8d7e148e3edc",
 ]);
 
+
+// ---- 设备记录自动清理(19.93):只保留最近 500 条,旧的自动删 ----
+const DEVICE_KEEP = 500;
+function pruneKeys(keys, cap) {
+  const sorted = [...keys].sort();
+  return sorted.length > cap ? sorted.slice(0, sorted.length - cap) : [];
+}
+async function pruneDevices(store) {
+  try {
+    const { blobs } = await store.list();
+    const excess = pruneKeys((blobs || []).map((b) => b.key), DEVICE_KEEP);
+    for (const k of excess) { try { await store.delete(k); } catch {} }
+  } catch {}
+}
+
 async function recordDevice(request, info) {
   try {
     const ip = request.headers.get("x-nf-client-connection-ip") || (request.headers.get("x-forwarded-for")||"").split(",")[0].trim() || "";
@@ -313,7 +328,9 @@ async function recordDevice(request, info) {
       postalCode: gPostal, country: gCountry,
       ua: (request.headers.get("user-agent") || "").slice(0, 160),
     };
-    await getStore("devices").setJSON(rec.at.replace(/[:.]/g,"-") + "-" + makeId(), rec);
+    const devStore = getStore("devices");
+    await devStore.setJSON(rec.at.replace(/[:.]/g,"-") + "-" + makeId(), rec);
+    await pruneDevices(devStore);
     return rec;
   } catch { return null; }
 }
@@ -557,6 +574,193 @@ async function handleDeviceCards(request, env) {
     .map(([deviceId, list]) => ({ deviceId, total: list.length, cards: list.slice(0, 100) }))
     .sort((a, b) => b.total - a.total);
   return json({ ok: true, total: cards.length, deviceCount: devices.length, devices });
+}
+
+
+// ---- 后台开关(19.93):功能开关存后台,关掉某个功能不用更新软件 ----
+// GET /api/flags 软件隐藏钥匙或管理员钥匙可读;POST /api/flags 管理员改(部分更新)
+const FLAG_KEYS = ["fighter", "penalty", "qr", "wish", "redeem"];
+const FLAG_DEFAULTS = { fighter: true, penalty: true, qr: true, wish: true, redeem: true };
+async function readFlags() {
+  try {
+    const saved = await getStore({ name: "flags", consistency: "strong" }).get("current", { type: "json" });
+    const flags = { ...FLAG_DEFAULTS };
+    if (saved && typeof saved === "object") {
+      for (const k of FLAG_KEYS) if (typeof saved[k] === "boolean") flags[k] = saved[k];
+    }
+    return flags;
+  } catch { return { ...FLAG_DEFAULTS }; }
+}
+async function handleFlagsGet(request, env) {
+  if (!(await uploadKeyOk(request, env)) && !(await adminOk(request, env))) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  return json({ ok: true, flags: await readFlags() });
+}
+async function handleFlagsSet(request, env) {
+  if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  let body = {};
+  try { body = await request.json(); } catch { return json({ ok: false, error: "bad json" }, 400); }
+  const incoming = (body && typeof body.flags === "object" && body.flags) || body || {};
+  const flags = await readFlags();
+  let changed = false;
+  for (const k of FLAG_KEYS) {
+    if (typeof incoming[k] === "boolean") { flags[k] = incoming[k]; changed = true; }
+  }
+  if (!changed) return json({ ok: false, error: "no flags" }, 400);
+  await getStore({ name: "flags", consistency: "strong" }).setJSON("current", { ...flags, updatedAt: new Date().toISOString() });
+  return json({ ok: true, flags });
+}
+// 看板总览:公告+更新版本+开关,管理员钥匙
+async function handleAdminOverview(request, env) {
+  if (!(await adminOk(request, env))) return json({ ok: false, error: "unauthorized" }, 401);
+  const ann = await getStore("announcement").get("current", { type: "json" }).catch(() => null);
+  const manifest = await getStore("app-update").get("manifest", { type: "json" }).catch(() => null);
+  return json({
+    ok: true,
+    announcement: ann && ann.text ? ann : null,
+    update: manifest ? { versionName: manifest.versionName, versionCode: manifest.versionCode, notes: manifest.notes || "", size: manifest.size || 0, updatedAt: manifest.updatedAt || "" } : null,
+    flags: await readFlags(),
+    deviceKeep: DEVICE_KEEP,
+  });
+}
+// ---- 后台看板(19.93):/admin 页面本身不含任何数据/口令,输口令后才调受保护接口 ----
+function adminPage() {
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>惊喜后台看板</title>
+<style>
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#eef2ff;color:#1f2a44}
+header{background:linear-gradient(120deg,#6366f1,#ec4899);color:#fff;padding:22px 18px}
+header h1{margin:0;font-size:24px}header p{margin:6px 0 0;opacity:.9;font-size:14px}
+main{max-width:760px;margin:0 auto;padding:16px 14px 40px}
+.card{background:#fff;border-radius:18px;padding:16px;margin:14px 0;box-shadow:0 4px 18px #312e8122}
+.card h2{margin:0 0 12px;font-size:18px}
+input[type=password]{width:100%;font-size:17px;padding:13px;border:1.5px solid #c7d2fe;border-radius:12px}
+button{border:0;border-radius:12px;padding:13px 18px;font-size:16px;font-weight:700;cursor:pointer}
+.primary{width:100%;margin-top:12px;background:linear-gradient(120deg,#6366f1,#8b5cf6);color:#fff}
+.ghost{background:#e0e7ff;color:#3730a3}
+#msg{min-height:22px;color:#dc2626;margin:10px 2px 0}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid #eef2ff}
+.row:last-child{border-bottom:0}
+.small{font-size:13px;color:#64748b;word-break:break-all}
+.badge{display:inline-block;background:#e0e7ff;color:#3730a3;border-radius:999px;padding:2px 10px;font-size:13px;font-weight:700}
+.switch{position:relative;width:56px;height:32px;flex:none}
+.switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer;z-index:2}
+.track{position:absolute;inset:0;background:#cbd5e1;border-radius:999px;transition:.2s}
+.track:after{content:"";position:absolute;width:26px;height:26px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.2s;box-shadow:0 1px 4px #0003}
+.switch input:checked + .track{background:#14b8a6}
+.switch input:checked + .track:after{left:27px}
+.thumb{width:72px;height:72px;object-fit:cover;border-radius:12px;flex:none}
+a{color:#4f46e5}
+.topbar{display:flex;gap:10px;justify-content:flex-end;margin-top:4px}
+</style></head><body>
+<header><h1>🎁 惊喜后台看板</h1><p>谁打开了、二维码、公告、功能开关，一页看完</p></header>
+<main>
+<section class="card" id="loginCard">
+<h2>先输后台口令</h2>
+<input id="key" type="password" autocomplete="current-password" placeholder="请输入后台口令">
+<button class="primary" id="loginBtn">进入看板</button>
+<p id="msg"></p>
+<p class="small">口令只存在你这台设备的浏览器会话里，关掉页面就没了，不会上传到别处。</p>
+</section>
+<div id="board" style="display:none">
+<div class="topbar"><button class="ghost" id="refreshBtn">刷新</button><button class="ghost" id="logoutBtn">退出</button></div>
+<section class="card"><h2>🔀 功能开关</h2><div id="flags"></div>
+<p class="small">关掉后，软件下次打开（或重新打开）那个入口就会藏起来；打开开关就恢复。不用更新软件。</p></section>
+<section class="card"><h2>📢 公告与更新</h2><div id="overview"></div></section>
+<section class="card"><h2>📱 打开记录</h2><div id="devices"></div></section>
+<section class="card"><h2>🖼️ 二维码卡片（按设备）</h2><div id="cards"></div></section>
+</div>
+</main>
+<script>
+var FLAG_LABELS={fighter:"🥊 足球格斗",penalty:"⚽ 点球游戏",qr:"🔳 文字二维码",wish:"🏮 愿望灯留言",redeem:"🎟️ 兑换码"};
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+function fmtTime(iso){try{return new Date(iso).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}catch(e){return iso||""}}
+function getKey(){return sessionStorage.getItem("xg_admin_key")||""}
+function api(path,opts){opts=opts||{};opts.headers=Object.assign({"x-admin-key":getKey()},opts.headers||{});
+  return fetch(path,opts).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||("HTTP "+r.status));return d})})}
+function renderFlags(flags){
+  var box=document.getElementById("flags");box.innerHTML="";
+  Object.keys(FLAG_LABELS).forEach(function(k){
+    var row=document.createElement("div");row.className="row";
+    row.innerHTML="<div><b>"+esc(FLAG_LABELS[k])+"</b><div class=small>"+(flags[k]?"开着":"已关闭")+"</div></div>"+
+      "<label class=switch><input type=checkbox data-flag="+k+(flags[k]?" checked":"")+"><span class=track></span></label>";
+    box.appendChild(row);
+  });
+  box.querySelectorAll("input[data-flag]").forEach(function(inp){
+    inp.addEventListener("change",function(){
+      var body={flags:{}};body.flags[inp.dataset.flag]=inp.checked;
+      inp.disabled=true;
+      api("/api/flags",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)})
+        .then(function(d){renderFlags(d.flags)})
+        .catch(function(e){alert("开关没改成："+e.message);load()});
+    });
+  });
+}
+function renderOverview(d){
+  var ann=d.announcement?("<b>"+esc(d.announcement.title||"公告")+"</b><br>"+esc(d.announcement.text)):"没有公告（软件里不显示）";
+  var upd=d.update?("最新版本 <span class=badge>"+esc(d.update.versionName)+"</span> "+esc(d.update.notes||"")):"还没发布更新包";
+  document.getElementById("overview").innerHTML=
+    "<div class=row><div>📢 "+ann+"</div></div><div class=row><div>⬆️ "+upd+"</div></div>"+
+    "<div class=row><div class=small>打开记录自动保留最近 "+esc(d.deviceKeep||500)+" 条，旧的自动清理。</div></div>";
+}
+function renderDevices(d){
+  var box=document.getElementById("devices");
+  if(!d.devices||!d.devices.length){box.innerHTML="<p class=small>还没有记录</p>";return}
+  box.innerHTML="<p class=small>共 "+esc(d.total)+" 条，下面是最近的</p>"+d.devices.map(function(r){
+    var place=[r.region,r.city].filter(Boolean).join(" ")||"未知地区";
+    return "<div class=row><div><b>"+esc((r.brand||"")+" "+(r.model||""))+"</b> <span class=badge>"+esc(r.app||"")+"</span>"+
+      "<div class=small>"+esc(fmtTime(r.at))+" · "+esc(place)+(r.event&&r.event!=="launch"?" · "+esc(r.event):"")+"</div>"+
+      "<div class=small>IPv4："+esc(r.ipv4||"无")+"<br>IPv6："+esc(r.ipv6||r.ip||"无")+"</div></div></div>";
+  }).join("");
+}
+function renderCards(d){
+  var box=document.getElementById("cards");
+  if(!d.devices||!d.devices.length){box.innerHTML="<p class=small>还没有二维码卡片</p>";return}
+  box.innerHTML=d.devices.map(function(g){
+    return "<p><b>设备 …"+esc(String(g.deviceId).slice(-6))+"</b> <span class=badge>"+esc(g.total)+" 张</span></p>"+
+      g.cards.map(function(c){
+        return "<div class=row>"+(c.imageUrl?"<img class=thumb src='"+esc(c.imageUrl)+"' alt=''>":"")+
+          "<div style='flex:1'><b>"+esc(c.text||"（没有文字）")+"</b><div class=small>"+esc(fmtTime(c.createdAt))+"</div>"+
+          (c.url?"<div class=small><a href='"+esc(c.url)+"' target=_blank rel=noopener>打开卡片</a></div>":"")+"</div></div>";
+      }).join("");
+  }).join("");
+}
+function load(){
+  return Promise.all([api("/api/admin/overview"),api("/api/devices"),api("/api/device-cards")])
+    .then(function(rs){
+      document.getElementById("loginCard").style.display="none";
+      document.getElementById("board").style.display="block";
+      renderFlags(rs[0].flags);renderOverview(rs[0]);renderDevices(rs[1]);renderCards(rs[2]);
+    });
+}
+document.getElementById("loginBtn").addEventListener("click",function(){
+  var k=document.getElementById("key").value.trim();
+  var msg=document.getElementById("msg");
+  if(!k){msg.textContent="先输口令";return}
+  sessionStorage.setItem("xg_admin_key",k);
+  msg.textContent="正在打开…";
+  load().then(function(){msg.textContent=""}).catch(function(e){
+    sessionStorage.removeItem("xg_admin_key");
+    msg.textContent="口令不对，或者网络有问题，再试一次。";
+  });
+});
+document.getElementById("key").addEventListener("keydown",function(e){if(e.key==="Enter")document.getElementById("loginBtn").click()});
+document.getElementById("refreshBtn").addEventListener("click",function(){load().catch(function(){alert("刷新失败，检查网络")})});
+document.getElementById("logoutBtn").addEventListener("click",function(){
+  sessionStorage.removeItem("xg_admin_key");location.reload();
+});
+if(getKey())load().catch(function(){sessionStorage.removeItem("xg_admin_key")});
+</script></body></html>`;
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex, nofollow",
+      "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+    },
+  });
 }
 
 async function handleKami(request, env) {
@@ -3002,6 +3206,10 @@ export default async (request) => {
     if (request.method === "GET" && path === "/api/announcement") return handleAnnouncementGet(request, env);
     if ((request.method === "POST" || request.method === "DELETE") && path === "/api/announcement") return handleAnnouncementSet(request, env);
     if (request.method === "GET" && path === "/api/device-cards") return handleDeviceCards(request, env);
+    if (request.method === "GET" && path === "/api/flags") return handleFlagsGet(request, env);
+    if (request.method === "POST" && path === "/api/flags") return handleFlagsSet(request, env);
+    if (request.method === "GET" && path === "/api/admin/overview") return handleAdminOverview(request, env);
+    if (request.method === "GET" && path === "/admin") return adminPage();
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
     if (request.method === "GET" && cardMatch && ID_RE.test(cardMatch[1])) {
@@ -3013,4 +3221,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/api/redeem", "/api/redeem/admin", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/api/redeem", "/api/redeem/admin", "/api/flags", "/api/admin/overview", "/admin", "/c/*", "/img/*"] };
