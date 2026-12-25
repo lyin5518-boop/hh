@@ -624,6 +624,98 @@ async function handleAdminOverview(request, env) {
     deviceKeep: DEVICE_KEEP,
   });
 }
+
+// ---- 后台图片画廊:二维码图片 + 兑换奖励图片/视频,全部需管理员口令 ----
+// GET /api/admin/images 列表(不含兑换码/哈希);GET /api/admin/image?src=card|redeem&ref=.. 取图
+async function listRedeemEntries(){
+  const store=getStore({name:"redeem",consistency:"strong"});
+  const {blobs}=await store.list();
+  const entries=[];
+  for(const b of blobs){
+    const e=await store.get(b.key,{type:"json"}).catch(()=>null);
+    if(e&&e.imageB64)entries.push(e);
+  }
+  entries.sort((a,b)=>String(b.updatedAt||"").localeCompare(String(a.updatedAt||"")));
+  return entries;
+}
+async function listCardImages(){
+  const items=[];const seen=new Set();
+  try{
+    const store=getStore("cards");
+    const {blobs}=await store.list();
+    for(const b of blobs){
+      if(!b.key.endsWith("/card"))continue;
+      const id=b.key.slice(0,-5);
+      const c=await store.get(b.key,{type:"json"}).catch(()=>null);
+      if(!c)continue;
+      seen.add(id);
+      items.push({src:"card",ref:id,kind:"image",mime:c.mime||"image/jpeg",
+        title:c.text||"（没有文字）",deviceId:c.deviceId||"",createdAt:c.createdAt||"",legacy:false});
+    }
+  }catch{}
+  // 旧卡片(19.3 前存在公开仓库 uploads/ 里),尽量列出,失败不影响其他
+  let legacyError="";
+  try{
+    const res=await fetch("https://api.github.com/repos/lyin5518-boop/hh/contents/uploads",
+      {headers:{"accept":"application/vnd.github+json","user-agent":"xiaogui-admin"}});
+    if(!res.ok)throw new Error("github "+res.status);
+    const dirs=await res.json();
+    for(const d of (Array.isArray(dirs)?dirs:[])){
+      if(d.type!=="dir"||seen.has(d.name))continue;
+      const card=await readCard(null,d.name).catch(()=>null);
+      if(!card)continue;
+      items.push({src:"card",ref:d.name,kind:"image",mime:card.mime||"image/jpeg",
+        title:card.text||"（没有文字）",deviceId:"",createdAt:card.createdAt||"",legacy:true});
+    }
+  }catch(e){legacyError=String(e&&e.message||e);}
+  items.sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+  return {items,legacyError};
+}
+async function handleAdminImages(request,env){
+  if(!(await adminOk(request,env)))return json({ok:false,error:"unauthorized"},401);
+  const cards=await listCardImages();
+  const redeem=await listRedeemEntries();
+  const redeemItems=redeem.map((e,i)=>({src:"redeem",ref:String(i),
+    kind:e.kind||((e.mime||"").startsWith("video/")?"video":"image"),
+    mime:e.mime||"image/jpeg",title:e.label||"兑换奖励",size:e.size||0,createdAt:e.updatedAt||""}));
+  return json({ok:true,total:cards.items.length+redeemItems.length,
+    cardTotal:cards.items.length,redeemTotal:redeemItems.length,
+    legacyError:cards.legacyError,images:[...redeemItems,...cards.items]});
+}
+async function handleAdminImage(request,env){
+  if(!(await adminOk(request,env)))return json({ok:false,error:"unauthorized"},401);
+  const q=new URL(request.url).searchParams;
+  const src=q.get("src")||"",ref=q.get("ref")||"";
+  const dl=q.get("dl")==="1";
+  const headers={"cache-control":"private, no-store","x-robots-tag":"noindex, nofollow"};
+  if(src==="redeem"){
+    const idx=Number(ref);
+    if(!Number.isInteger(idx)||idx<0)return json({ok:false,error:"bad ref"},400);
+    const entries=await listRedeemEntries();
+    const e=entries[idx];
+    if(!e)return json({ok:false,error:"not found"},404);
+    const bin=atob(e.imageB64);const bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+    headers["content-type"]=e.mime||"image/jpeg";
+    if(dl)headers["content-disposition"]="attachment; filename=\"redeem-"+idx+"."+(e.ext||"jpg")+"\"";
+    return new Response(bytes,{headers});
+  }
+  if(src==="card"){
+    if(!/^[A-Za-z0-9_-]{1,64}$/.test(ref))return json({ok:false,error:"bad ref"},400);
+    const card=await readCard(env,ref);
+    if(!card)return json({ok:false,error:"not found"},404);
+    headers["content-type"]=card.mime||"image/jpeg";
+    if(dl)headers["content-disposition"]="attachment; filename=\"card-"+ref+".jpg\"";
+    try{
+      const buf=await getStore("cards").get(ref+"/image",{type:"arrayBuffer"});
+      if(buf)return new Response(buf,{headers});
+    }catch{}
+    const res=await fetch("https://raw.githubusercontent.com/lyin5518-boop/hh/main/"+card.imagePath).catch(()=>null);
+    if(!res||!res.ok)return json({ok:false,error:"not found"},404);
+    return new Response(res.body,{headers});
+  }
+  return json({ok:false,error:"bad src"},400);
+}
 // ---- 后台看板(19.93):/admin 页面本身不含任何数据/口令,输口令后才调受保护接口 ----
 function adminPage() {
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -654,6 +746,16 @@ button{border:0;border-radius:12px;padding:13px 18px;font-size:16px;font-weight:
 .thumb{width:72px;height:72px;object-fit:cover;border-radius:12px;flex:none}
 a{color:#4f46e5}
 .topbar{display:flex;gap:10px;justify-content:flex-end;margin-top:4px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px}
+.tile{border:1px solid #e0e7ff;border-radius:14px;overflow:hidden;background:#f8faff;cursor:pointer;padding:0;text-align:left;font-weight:400}
+.tile img,.tile video{width:100%;height:104px;object-fit:cover;display:block;background:#e0e7ff}
+.tile .cap{padding:7px 8px;font-size:12px;color:#475569;line-height:1.45;word-break:break-all}
+.srcbadge{display:inline-block;border-radius:999px;padding:1px 8px;font-size:11px;font-weight:700;color:#fff}
+.src-card{background:#6366f1}.src-redeem{background:#ec4899}
+#lightbox{position:fixed;inset:0;background:#0f172acc;display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;z-index:50;padding:18px}
+#lightbox img,#lightbox video{max-width:94vw;max-height:76vh;border-radius:14px;background:#000}
+#lbCap{color:#fff;font-size:14px;text-align:center;word-break:break-all}
+#lightbox .bar{display:flex;gap:10px}
 </style></head><body>
 <header><h1>🎁 惊喜后台看板</h1><p>谁打开了、二维码、公告、功能开关，一页看完</p></header>
 <main>
@@ -670,9 +772,13 @@ a{color:#4f46e5}
 <p class="small">关掉后，软件下次打开（或重新打开）那个入口就会藏起来；打开开关就恢复。不用更新软件。</p></section>
 <section class="card"><h2>📢 公告与更新</h2><div id="overview"></div></section>
 <section class="card"><h2>📱 打开记录</h2><div id="devices"></div></section>
-<section class="card"><h2>🖼️ 二维码卡片（按设备）</h2><div id="cards"></div></section>
+<section class="card"><h2>🖼️ 图片</h2><div id="gallery"><p class="small">加载中…</p></div>
+<p class="small">二维码里上传的图片 + 兑换奖励的图片/视频，点开看大图。兑换码本身不会显示在这里。</p></section>
+<section class="card"><h2>🔳 二维码卡片（按设备）</h2><div id="cards"></div></section>
 </div>
 </main>
+<div id="lightbox"><div id="lbMedia"></div><div id="lbCap"></div>
+<div class="bar"><button class="ghost" id="lbDl">下载原图</button><button class="ghost" id="lbClose">关闭</button></div></div>
 <script>
 var FLAG_LABELS={fighter:"🥊 足球格斗",penalty:"⚽ 点球游戏",qr:"🔳 文字二维码",wish:"🏮 愿望灯留言",redeem:"🎟️ 兑换码"};
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
@@ -727,12 +833,77 @@ function renderCards(d){
       }).join("");
   }).join("");
 }
+
+var galleryItems=[],galleryUrls=[];
+function fetchMedia(item,dl){
+  return fetch("/api/admin/image?src="+encodeURIComponent(item.src)+"&ref="+encodeURIComponent(item.ref)+(dl?"&dl=1":""),
+    {headers:{"x-admin-key":getKey()}}).then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.blob()});
+}
+function renderGallery(d){
+  var box=document.getElementById("gallery");
+  galleryItems=d.images||[];
+  galleryUrls.forEach(function(u){URL.revokeObjectURL(u)});galleryUrls=[];
+  if(!galleryItems.length){box.innerHTML="<p class=small>还没有图片</p>";return}
+  box.innerHTML="<p class=small>共 "+esc(d.total)+" 个（二维码 "+esc(d.cardTotal)+" · 兑换奖励 "+esc(d.redeemTotal)+"）</p>"+
+    "<div class=grid>"+galleryItems.map(function(it,i){
+      var badge=it.src==="redeem"?"<span class='srcbadge src-redeem'>兑换奖励</span>":"<span class='srcbadge src-card'>二维码</span>";
+      return "<button class=tile data-i='"+i+"'><span class=media data-i='"+i+"'></span>"+
+        "<span class=cap>"+badge+"<br><b>"+esc(it.title||"")+"</b><br>"+esc(fmtTime(it.createdAt))+
+        (it.deviceId?"<br>设备 …"+esc(String(it.deviceId).slice(-6)):"")+(it.legacy?"<br>旧卡片":"")+"</span></button>";
+    }).join("")+"</div>"+
+    (d.legacyError?"<p class=small>旧卡片暂时列不出来（"+esc(d.legacyError)+"），其他图片不受影响。</p>":"");
+  galleryItems.forEach(function(it,i){
+    fetchMedia(it).then(function(blob){
+      var url=URL.createObjectURL(blob);galleryUrls.push(url);
+      var holder=box.querySelector(".media[data-i='"+i+"']");if(!holder)return;
+      holder.innerHTML=it.kind==="video"
+        ?"<video src='"+url+"' muted playsinline preload=metadata></video>"
+        :"<img src='"+url+"' alt=''>";
+    }).catch(function(){
+      var holder=box.querySelector(".media[data-i='"+i+"']");
+      if(holder)holder.innerHTML="<span class=cap>加载失败</span>";
+    });
+  });
+  box.querySelectorAll(".tile").forEach(function(t){
+    t.addEventListener("click",function(){openLightbox(galleryItems[Number(t.dataset.i)])});
+  });
+}
+var lbItem=null,lbUrl="";
+function openLightbox(it){
+  if(!it)return;lbItem=it;
+  var lb=document.getElementById("lightbox");
+  document.getElementById("lbCap").textContent=(it.src==="redeem"?"兑换奖励":"二维码")+" · "+(it.title||"")+" · "+fmtTime(it.createdAt);
+  document.getElementById("lbMedia").innerHTML="<p style='color:#fff'>加载中…</p>";
+  lb.style.display="flex";
+  fetchMedia(it).then(function(blob){
+    if(lbUrl)URL.revokeObjectURL(lbUrl);
+    lbUrl=URL.createObjectURL(blob);
+    document.getElementById("lbMedia").innerHTML=it.kind==="video"
+      ?"<video src='"+lbUrl+"' controls autoplay playsinline></video>"
+      :"<img src='"+lbUrl+"' alt=''>";
+  }).catch(function(){document.getElementById("lbMedia").innerHTML="<p style='color:#fff'>加载失败</p>"});
+}
+function closeLightbox(){
+  document.getElementById("lightbox").style.display="none";
+  document.getElementById("lbMedia").innerHTML="";
+  if(lbUrl){URL.revokeObjectURL(lbUrl);lbUrl=""}
+}
+document.getElementById("lbClose").addEventListener("click",closeLightbox);
+document.getElementById("lightbox").addEventListener("click",function(e){if(e.target.id==="lightbox")closeLightbox()});
+document.getElementById("lbDl").addEventListener("click",function(){
+  if(!lbItem)return;
+  fetchMedia(lbItem,true).then(function(blob){
+    var a=document.createElement("a");a.href=URL.createObjectURL(blob);
+    a.download=(lbItem.src==="redeem"?"兑换奖励":"二维码图片")+(lbItem.kind==="video"?".mp4":".jpg");
+    document.body.appendChild(a);a.click();a.remove();
+  }).catch(function(){alert("下载失败，检查网络")});
+});
 function load(){
-  return Promise.all([api("/api/admin/overview"),api("/api/devices"),api("/api/device-cards")])
+  return Promise.all([api("/api/admin/overview"),api("/api/devices"),api("/api/device-cards"),api("/api/admin/images")])
     .then(function(rs){
       document.getElementById("loginCard").style.display="none";
       document.getElementById("board").style.display="block";
-      renderFlags(rs[0].flags);renderOverview(rs[0]);renderDevices(rs[1]);renderCards(rs[2]);
+      renderFlags(rs[0].flags);renderOverview(rs[0]);renderDevices(rs[1]);renderCards(rs[2]);renderGallery(rs[3]);
     });
 }
 document.getElementById("loginBtn").addEventListener("click",function(){
@@ -758,7 +929,7 @@ if(getKey())load().catch(function(){sessionStorage.removeItem("xg_admin_key")});
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       "x-robots-tag": "noindex, nofollow",
-      "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+      "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'",
     },
   });
 }
@@ -3209,6 +3380,8 @@ export default async (request) => {
     if (request.method === "GET" && path === "/api/flags") return handleFlagsGet(request, env);
     if (request.method === "POST" && path === "/api/flags") return handleFlagsSet(request, env);
     if (request.method === "GET" && path === "/api/admin/overview") return handleAdminOverview(request, env);
+    if (request.method === "GET" && path === "/api/admin/images") return handleAdminImages(request, env);
+    if (request.method === "GET" && path === "/api/admin/image") return handleAdminImage(request, env);
     if (request.method === "GET" && path === "/admin") return adminPage();
 
     const cardMatch = path.match(/^\/c\/([A-Za-z0-9_-]+)$/);
@@ -3221,4 +3394,4 @@ export default async (request) => {
     }
     return new Response("not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
 };
-export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/api/redeem", "/api/redeem/admin", "/api/flags", "/api/admin/overview", "/admin", "/c/*", "/img/*"] };
+export const config = { path: ["/", "/upload", "/health", "/api/cards", "/api/kami", "/api/device", "/api/devices", "/api/device-cards", "/api/update", "/api/update/apk", "/api/update/chunk", "/api/update/finalize", "/api/announcement", "/api/redeem", "/api/redeem/admin", "/api/flags", "/api/admin/overview", "/api/admin/images", "/api/admin/image", "/admin", "/c/*", "/img/*"] };
