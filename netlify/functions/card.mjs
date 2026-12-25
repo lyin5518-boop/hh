@@ -625,7 +625,7 @@ async function handleAdminOverview(request, env) {
   });
 }
 
-// ---- 后台图片画廊:二维码图片 + 兑换奖励图片/视频,全部需管理员口令 ----
+// ---- 后台图片画廊(gallery+pagination):二维码图片 + 兑换奖励图片/视频,全部需管理员口令 ----
 // GET /api/admin/images 列表(不含兑换码/哈希);GET /api/admin/image?src=card|redeem&ref=.. 取图
 async function listRedeemEntries(){
   const store=getStore({name:"redeem",consistency:"strong"});
